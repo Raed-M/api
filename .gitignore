@@ -1,0 +1,3 @@
+/.pytest_cache
+/.venv
+/churn_model.ipynb
