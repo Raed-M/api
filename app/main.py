@@ -9,6 +9,7 @@ from typing import Any
 from flask import Flask, jsonify, request, Response
 from pydantic import ValidationError as PydanticValidationError
 
+from app.docs import build_docs
 from app.errors import APIError, ModelUnavailableError, NotFoundError, PayloadTooLargeError, ValidationError
 from app.predictor import ChurnPredictor
 from app.schemas import CustomerInput, PredictionRequest, PredictionResponse, HealthResponse, ModelMetadataResponse, ListResponse, Pagination
@@ -53,6 +54,10 @@ def create_app() -> Flask:
     @app.errorhandler(500)
     def handle_internal_error(error: Exception):
         return APIError('INTERNAL_ERROR', 'An unexpected error occurred', 500).to_response()
+
+    @app.get('/docs')
+    def docs():
+        return jsonify(build_docs()), 200
 
     @app.get('/health')
     def health():
