@@ -1,3 +1,5 @@
 /.pytest_cache
 /.venv
 /churn_model.ipynb
+__pycache__
+tests/
