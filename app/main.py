@@ -1,108 +1,158 @@
 from __future__ import annotations
 
-import os
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from functools import wraps
 from typing import Any
 
-from flask import Flask, jsonify, request, Response
+from fastapi import FastAPI, Path, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError as PydanticValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.docs import build_docs
 from app.errors import APIError, ModelUnavailableError, NotFoundError, PayloadTooLargeError, ValidationError
 from app.predictor import ChurnPredictor
-from app.schemas import CustomerInput, PredictionRequest, PredictionResponse, HealthResponse, ModelMetadataResponse, ListResponse, Pagination
+from app.schemas import (
+    BatchPredictionEnvelope,
+    ErrorEnvelope,
+    HealthResponse,
+    ListResponse,
+    ModelMetadataEnvelope,
+    PredictionEnvelope,
+    PredictionRequest,
+    RootResponse,
+)
 
 
-def create_app() -> Flask:
-    app = Flask(__name__)
-
+def create_app() -> FastAPI:
     predictor = ChurnPredictor()
     predictions: dict[str, dict[str, Any]] = {}
 
-    @app.before_request
-    def ensure_request_id() -> None:
-        request_id = request.headers.get('X-Request-ID', str(uuid.uuid4()))
-        request.environ['request_id'] = request_id
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        try:
+            predictor.load()
+        except Exception as exc:
+            app.state.load_error = str(exc)
+        yield
 
-    @app.after_request
-    def attach_request_id(response: Response) -> Response:
-        response.headers['X-Request-ID'] = request.environ.get('request_id', str(uuid.uuid4()))
+    app = FastAPI(title='Churn Prediction API', lifespan=lifespan)
+
+    @app.middleware('http')
+    async def attach_request_id(request: Request, call_next):
+        request_id = request.headers.get('X-Request-ID', str(uuid.uuid4()))
+        request.state.request_id = request_id
+        response = await call_next(request)
+        response.headers['X-Request-ID'] = request_id
         return response
 
-    @app.errorhandler(APIError)
-    def handle_api_error(error: APIError):
-        return error.to_response()
+    @app.exception_handler(APIError)
+    async def handle_api_error(_: Request, error: APIError):
+        return JSONResponse(
+            status_code=error.status_code,
+            content={'error': {'code': error.code, 'message': error.message, 'details': error.details}},
+        )
 
-    @app.errorhandler(PydanticValidationError)
-    def handle_pydantic_validation(error: PydanticValidationError):
+    @app.exception_handler(PydanticValidationError)
+    async def handle_pydantic_validation(_: Request, error: PydanticValidationError):
         details = [
             {'field': '.'.join(str(part) for part in err['loc']), 'message': err['msg']}
             for err in error.errors(include_url=False)
         ]
-        return ValidationError('Request validation failed', details).to_response()
+        return JSONResponse(
+            status_code=422,
+            content={'error': {'code': 'VALIDATION_ERROR', 'message': 'Request validation failed', 'details': details}},
+        )
 
-    @app.errorhandler(404)
-    def handle_not_found(_: Exception):
-        return NotFoundError('The requested resource was not found').to_response()
+    @app.exception_handler(RequestValidationError)
+    async def handle_request_validation(_: Request, error: RequestValidationError):
+        details = [
+            {'field': '.'.join(str(part) for part in err['loc'] if part != 'body'), 'message': err['msg']}
+            for err in error.errors()
+        ]
+        return JSONResponse(
+            status_code=422,
+            content={'error': {'code': 'VALIDATION_ERROR', 'message': 'Request validation failed', 'details': details}},
+        )
 
-    @app.errorhandler(413)
-    def handle_payload_too_large(_: Exception):
-        return PayloadTooLargeError('The request body exceeds the maximum size').to_response()
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(_: Request, error: StarletteHTTPException):
+        if error.status_code == 404:
+            return JSONResponse(
+                status_code=404,
+                content={'error': {'code': 'NOT_FOUND', 'message': 'The requested resource was not found', 'details': []}},
+            )
+        if error.status_code == 413:
+            return JSONResponse(
+                status_code=413,
+                content={'error': {'code': 'PAYLOAD_TOO_LARGE', 'message': 'The request body exceeds the maximum size', 'details': []}},
+            )
+        return JSONResponse(
+            status_code=error.status_code,
+            content={'error': {'code': 'HTTP_ERROR', 'message': str(error.detail), 'details': []}},
+        )
 
-    @app.errorhandler(500)
-    def handle_internal_error(error: Exception):
-        return APIError('INTERNAL_ERROR', 'An unexpected error occurred', 500).to_response()
+    @app.exception_handler(Exception)
+    async def handle_internal_error(_: Request, __: Exception):
+        return JSONResponse(
+            status_code=500,
+            content={'error': {'code': 'INTERNAL_ERROR', 'message': 'An unexpected error occurred', 'details': []}},
+        )
 
-    @app.get('/docs')
-    def docs():
-        return jsonify(build_docs()), 200
+    @app.get('/', response_model=RootResponse, summary='API welcome message')
+    async def root():
+        return {'message': 'Welcome to the Churn Prediction API. Use /docs for API documentation.'}
 
-    @app.get('/health')
-    def health():
+    @app.get(
+        '/health',
+        response_model=HealthResponse,
+        summary='Check API and model health',
+        responses={503: {'model': HealthResponse, 'description': 'Model failed to load'}},
+    )
+    async def health():
         if predictor.model is None or predictor.metadata is None:
-            return jsonify({
+            return JSONResponse(status_code=503, content={
                 'status': 'degraded',
                 'model_loaded': False,
                 'model_name': None,
                 'version': None,
-            }), 503
+            })
 
-        return jsonify({
+        return {
             'status': 'ok',
             'model_loaded': True,
             'model_name': predictor.metadata['model_name'],
             'version': predictor.metadata['version'],
-        }), 200
+        }
 
-    @app.get('/v1/model')
-    def model_info():
+    @app.get(
+        '/v1/model',
+        response_model=ModelMetadataEnvelope,
+        summary='Get metadata about the loaded model',
+        responses={503: {'model': ErrorEnvelope, 'description': 'Model is not loaded'}},
+    )
+    async def model_info():
         if predictor.model is None or predictor.metadata is None:
             raise ModelUnavailableError('Model is not loaded')
 
-        return jsonify({
-            'data': predictor.metadata,
-        }), 200
+        return {'data': predictor.metadata}
 
-    @app.post('/v1/predictions')
-    def create_prediction():
+    @app.post(
+        '/v1/predictions',
+        status_code=201,
+        response_model=PredictionEnvelope,
+        summary='Create a churn prediction for a single customer',
+        responses={
+            422: {'model': ErrorEnvelope, 'description': 'Request validation failed'},
+            503: {'model': ErrorEnvelope, 'description': 'Model is not loaded'},
+        },
+    )
+    async def create_prediction(body: PredictionRequest):
         if predictor.model is None or predictor.metadata is None:
             raise ModelUnavailableError('Model is not loaded')
 
-        payload = request.get_json(silent=True) or {}
-        if not isinstance(payload, dict):
-            raise ValidationError('Request body must be a JSON object', [{'field': 'body', 'message': 'Expected an object'}])
-
-        customer_payload = payload.get('customer', payload)
-        try:
-            CustomerInput.model_validate(customer_payload)
-        except PydanticValidationError as exc:
-            raise ValidationError('Request validation failed', [
-                {'field': '.'.join(str(part) for part in err['loc']), 'message': err['msg']}
-                for err in exc.errors(include_url=False)
-            ]) from exc
-
+        customer_payload = body.customer.model_dump()
         prediction_result = predictor.predict(customer_payload)
         prediction_id = f"pred_{uuid.uuid4().hex[:12]}"
         response_payload = {
@@ -114,27 +164,32 @@ def create_app() -> Flask:
             'created_at': datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z'),
         }
         predictions[prediction_id] = response_payload
-        response = jsonify({'data': response_payload})
-        response.status_code = 201
-        response.headers['Location'] = f"/v1/predictions/{prediction_id}"
-        return response
+        return JSONResponse(
+            status_code=201,
+            content={'data': response_payload},
+            headers={'Location': f"/v1/predictions/{prediction_id}"},
+        )
 
-    @app.post('/v1/predictions:batch')
-    def batch_predictions():
+    @app.post(
+        '/v1/predictions:batch',
+        response_model=BatchPredictionEnvelope,
+        summary='Create churn predictions for a batch of up to 100 customers',
+        responses={
+            413: {'model': ErrorEnvelope, 'description': 'Batch size exceeds 100 customers'},
+            422: {'model': ErrorEnvelope, 'description': 'Request validation failed'},
+            503: {'model': ErrorEnvelope, 'description': 'Model is not loaded'},
+        },
+    )
+    async def batch_predictions(body: list[PredictionRequest]):
         if predictor.model is None or predictor.metadata is None:
             raise ModelUnavailableError('Model is not loaded')
 
-        payload = request.get_json(silent=True) or []
-        if not isinstance(payload, list):
-            raise ValidationError('Request body must be a JSON array', [{'field': 'body', 'message': 'Expected an array'}])
-        if len(payload) > 100:
+        if len(body) > 100:
             raise PayloadTooLargeError('Batch size cannot exceed 100 customers')
 
         results = []
-        for item in payload:
-            if not isinstance(item, dict):
-                raise ValidationError('Each batch item must be an object', [{'field': 'items', 'message': 'Expected an object'}])
-            customer_payload = item.get('customer', item)
+        for item in body:
+            customer_payload = item.customer.model_dump()
             prediction_result = predictor.predict(customer_payload)
             prediction_id = f"pred_{uuid.uuid4().hex[:12]}"
             response_payload = {
@@ -148,20 +203,33 @@ def create_app() -> Flask:
             predictions[prediction_id] = response_payload
             results.append(response_payload)
 
-        return jsonify({'data': results}), 200
+        return {'data': results}
 
-    @app.get('/v1/predictions/<prediction_id>')
-    def get_prediction(prediction_id: str):
+    @app.get(
+        '/v1/predictions/{prediction_id}',
+        response_model=PredictionEnvelope,
+        summary='Retrieve a previously created prediction by id',
+        responses={404: {'model': ErrorEnvelope, 'description': 'Prediction was not found'}},
+    )
+    async def get_prediction(
+        prediction_id: str = Path(..., description='Identifier of the prediction to retrieve.', examples=['pred_40b33f1c16ca']),
+    ):
         prediction = predictions.get(prediction_id)
         if prediction is None:
             raise NotFoundError(f'Prediction {prediction_id} was not found')
-        return jsonify({'data': prediction}), 200
+        return {'data': prediction}
 
-    @app.get('/v1/predictions')
-    def list_predictions():
-        limit = request.args.get('limit', default=20, type=int)
-        offset = request.args.get('offset', default=0, type=int)
-        label = request.args.get('label', default=None, type=str)
+    @app.get(
+        '/v1/predictions',
+        response_model=ListResponse,
+        summary='List predictions with optional pagination and label filtering',
+        responses={422: {'model': ErrorEnvelope, 'description': 'Invalid limit or offset'}},
+    )
+    async def list_predictions(
+        limit: int = Query(20, description='Maximum number of predictions to return.', examples=[10]),
+        offset: int = Query(0, description='Number of predictions to skip before collecting results.', examples=[0]),
+        label: str | None = Query(None, description="Filter results to a single label, e.g. 'churned' or 'retained'.", examples=['churned']),
+    ):
         if limit < 1:
             raise ValidationError('limit must be at least 1', [{'field': 'limit', 'message': 'Value must be >= 1'}])
         if offset < 0:
@@ -173,26 +241,21 @@ def create_app() -> Flask:
 
         total = len(filtered)
         page = filtered[offset:offset + limit]
-        response_payload = {
+        return {
             'data': page,
             'pagination': {'limit': limit, 'offset': offset, 'total': total},
         }
-        return jsonify(response_payload), 200
 
-    @app.delete('/v1/predictions/<prediction_id>')
-    def delete_prediction(prediction_id: str):
+    @app.delete(
+        '/v1/predictions/{prediction_id}',
+        status_code=204,
+        summary='Delete a prediction by id',
+    )
+    async def delete_prediction(
+        prediction_id: str = Path(..., description='Identifier of the prediction to delete.', examples=['pred_40b33f1c16ca']),
+    ):
         predictions.pop(prediction_id, None)
-        return '', 204
-
-    @app.before_request
-    def load_model_on_startup() -> None:
-        if not hasattr(app, '_model_loaded'):
-            try:
-                predictor.load()
-                app._model_loaded = True
-            except Exception as exc:
-                app._model_loaded = False
-                app._load_error = str(exc)
+        return None
 
     return app
 

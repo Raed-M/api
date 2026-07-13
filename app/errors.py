@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from flask import jsonify
-
 
 class APIError(Exception):
     def __init__(self, code: str, message: str, status_code: int, details: list[dict[str, Any]] | None = None):
@@ -12,15 +10,6 @@ class APIError(Exception):
         self.message = message
         self.status_code = status_code
         self.details = details or []
-
-    def to_response(self):
-        return jsonify({
-            'error': {
-                'code': self.code,
-                'message': self.message,
-                'details': self.details,
-            }
-        }), self.status_code
 
 
 class ValidationError(APIError):
